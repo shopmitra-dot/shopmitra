@@ -1,0 +1,126 @@
+name: Build ShopMitra APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Put the app in the www folder
+        run: |
+          mkdir -p www
+          cp index.html www/index.html
+
+      - name: Install packages
+        run: npm install
+
+      - name: Create Android project
+        run: npx cap add android
+
+      - name: App icon and splash
+        run: |
+          pip install pillow
+          cat > make_assets.py << 'PYEOF'
+          # Creates the ShopMitra app icon and splash images and puts them into the Android project.
+          import os, sys, glob, shutil
+          from PIL import Image, ImageDraw
+
+          RES = sys.argv[1] if len(sys.argv) > 1 else "android/app/src/main/res"
+          NAVY, EM, MINT = (11, 20, 36, 255), (25, 230, 140, 255), (45, 226, 196, 255)
+
+          def logo(size, bg=True, round_mask=False):
+              S = size * 4
+              im = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+              d = ImageDraw.Draw(im)
+              if bg:
+                  d.rounded_rectangle([0, 0, S - 1, S - 1], radius=int(S * 0.22), fill=NAVY)
+              u = S / 48.0
+              P = lambda x, y: (x * u, y * u)
+              top = [9, 15, 21, 27, 33, 39]
+              bot = [6, 13.2, 20.4, 27.6, 34.8, 42]
+              for i in range(5):
+                  col = EM if i % 2 else MINT
+                  d.polygon([P(top[i], 8), P(top[i + 1], 8), P(bot[i + 1], 17), P(bot[i], 17)], fill=col)
+              w = int(2.4 * u)
+              d.line([P(9, 20), P(9, 40), P(39, 40), P(39, 20)], fill=MINT, width=w, joint="curve")
+              d.line([P(14, 35), P(21, 28), P(26, 32), P(36, 21)], fill=EM, width=int(3.2 * u), joint="curve")
+              d.line([P(31, 21), P(37, 21), P(37, 27)], fill=EM, width=int(3.2 * u), joint="curve")
+              r = 1.6 * u
+              for x, y in [(14, 35), (36, 21), (31, 21), (37, 27)]:
+                  cx, cy = P(x, y)
+                  d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=EM)
+              im = im.resize((size, size), Image.LANCZOS)
+              if round_mask:
+                  m = Image.new("L", (size * 4, size * 4), 0)
+                  ImageDraw.Draw(m).ellipse([0, 0, size * 4 - 1, size * 4 - 1], fill=255)
+                  m = m.resize((size, size), Image.LANCZOS)
+                  out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+                  out.paste(im, (0, 0), m)
+                  im = out
+              return im
+
+          sizes = {"mdpi": 48, "hdpi": 72, "xhdpi": 96, "xxhdpi": 144, "xxxhdpi": 192}
+          for dpi, px in sizes.items():
+              folder = os.path.join(RES, "mipmap-" + dpi)
+              os.makedirs(folder, exist_ok=True)
+              logo(px).save(os.path.join(folder, "ic_launcher.png"))
+              logo(px, round_mask=True).save(os.path.join(folder, "ic_launcher_round.png"))
+              logo(px).save(os.path.join(folder, "ic_launcher_foreground.png"))
+          # use the plain PNG icons instead of the default adaptive icon
+          shutil.rmtree(os.path.join(RES, "mipmap-anydpi-v26"), ignore_errors=True)
+
+          for f in glob.glob(os.path.join(RES, "**", "splash.png"), recursive=True):
+              w, h = Image.open(f).size
+              img = Image.new("RGBA", (w, h), NAVY)
+              s = int(min(w, h) * 0.38)
+              img.paste(logo(s, bg=False), ((w - s) // 2, (h - s) // 2), logo(s, bg=False))
+              img.convert("RGB").save(f)
+          print("assets done")
+          PYEOF
+          python3 make_assets.py android/app/src/main/res
+
+      - name: Set app version
+        run: |
+          sed -i "s/versionCode 1/versionCode ${{ github.run_number }}/" android/app/build.gradle
+          sed -i "s/versionName \"1.0\"/versionName \"1.0.${{ github.run_number }}\"/" android/app/build.gradle
+
+      - name: Copy web app into Android
+        run: npx cap sync android
+
+      - name: Build APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Name the APK
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk ShopMitra.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ShopMitra-apk
+          path: ShopMitra.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: ShopMitra v1.0.${{ github.run_number }}
+          files: ShopMitra.apk
